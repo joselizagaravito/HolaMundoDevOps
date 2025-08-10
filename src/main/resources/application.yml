@@ -1,0 +1,51 @@
+server:
+  port: 8080
+  
+spring:
+  application:
+    name: holamundo
+  profiles:
+    active: ${SPRING_PROFILES_ACTIVE:local}
+    
+app:
+  environment: ${APP_ENVIRONMENT:local}
+  version: ${APP_VERSION:1.0.0}
+  
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      show-details: always
+
+---
+# Configuración para DEV
+spring:
+  config:
+    activate:
+      on-profile: dev
+      
+app:
+  environment: desarrollo
+
+---
+# Configuración para TEST  
+spring:
+  config:
+    activate:
+      on-profile: test
+      
+app:
+  environment: pruebas
+
+---
+# Configuración para PROD
+spring:
+  config:
+    activate:
+      on-profile: prod
+      
+app:
+  environment: produccion

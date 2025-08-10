@@ -1,0 +1,12 @@
+target/
+.git/
+.vscode/
+.idea/
+**/.DS_Store
+**/*.log
+**/tmp/
+docs/
+scripts/
+terraform/
+Makefile
+azure-pipelines.yml
