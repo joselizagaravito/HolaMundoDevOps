@@ -8,4 +8,3 @@ target/
 docs/
 scripts/
 Makefile
-azure-pipelines.yml

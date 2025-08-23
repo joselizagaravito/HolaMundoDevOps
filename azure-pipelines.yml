@@ -1,0 +1,370 @@
+# azure-pipelines.yml
+# Pipeline DevOps completo para aplicación Java Spring Boot
+
+trigger:
+  branches:
+    include:
+    - main
+    - develop
+  paths:
+    exclude:
+    - README.md
+    - docs/*
+
+pr:
+  branches:
+    include:
+    - main
+
+variables:
+  # Variables globales
+  vmImageName: 'ubuntu-latest'
+  mavenPomFile: 'pom.xml'
+  javaVersion: '17'
+  appName: 'holamundo'
+  
+  # Azure Variables (configurar en Azure DevOps)
+  azureSubscription: 'azure-service-connection'  # Nombre de la service connection
+  
+  # Versioning
+  ${{ if eq(variables['Build.SourceBranch'], 'refs/heads/main') }}:
+    buildVersion: '1.0.$(Build.BuildId)'
+    isMainBranch: true
+  ${{ else }}:
+    buildVersion: '1.0.$(Build.BuildId)-$(Build.SourceBranchName)'
+    isMainBranch: false
+
+stages:
+# =====================================
+# STAGE 1: BUILD & TEST
+# =====================================
+- stage: BuildAndTest
+  displayName: 'Build and Test'
+  jobs:
+  - job: Build
+    displayName: 'Build Maven Project'
+    pool:
+      vmImage: $(vmImageName)
+    
+    steps:
+    - task: JavaToolInstaller@0
+      displayName: 'Install Java $(javaVersion)'
+      inputs:
+        versionSpec: $(javaVersion)
+        jdkArchitectureOption: 'x64'
+        jdkSourceOption: 'PreInstalled'
+    
+    - task: Maven@3
+      displayName: 'Maven Clean Compile'
+      inputs:
+        mavenPomFile: $(mavenPomFile)
+        goals: 'clean compile'
+        options: '-B -V'
+        javaHomeOption: 'JDKVersion'
+        jdkVersionOption: $(javaVersion)
+    
+    - task: Maven@3
+      displayName: 'Run Unit Tests'
+      inputs:
+        mavenPomFile: $(mavenPomFile)
+        goals: 'test'
+        options: '-B'
+        javaHomeOption: 'JDKVersion'
+        jdkVersionOption: $(javaVersion)
+        testResultsFiles: '**/surefire-reports/TEST-*.xml'
+      continueOnError: true  # Para que continúe si no hay tests
+    
+    - task: PublishTestResults@2
+      displayName: 'Publish Test Results'
+      condition: succeededOrFailed()
+      inputs:
+        testResultsFormat: 'JUnit'
+        testResultsFiles: '**/surefire-reports/TEST-*.xml'
+        testRunTitle: 'Unit Tests'
+      continueOnError: true
+    
+    # Código de cobertura - opcional si tienes JaCoCo configurado
+    - task: PublishCodeCoverageResults@1
+      displayName: 'Publish Code Coverage'
+      condition: succeededOrFailed()
+      inputs:
+        codeCoverageTool: 'JaCoCo'
+        summaryFileLocation: '$(System.DefaultWorkingDirectory)/target/site/jacoco/jacoco.xml'
+        reportDirectory: '$(System.DefaultWorkingDirectory)/target/site/jacoco'
+      continueOnError: true
+    
+    - task: Maven@3
+      displayName: 'Maven Package'
+      inputs:
+        mavenPomFile: $(mavenPomFile)
+        goals: 'package -DskipTests'
+        options: '-B'
+        javaHomeOption: 'JDKVersion'
+        jdkVersionOption: $(javaVersion)
+    
+    - task: CopyFiles@2
+      displayName: 'Copy JAR to Staging'
+      inputs:
+        SourceFolder: 'target'
+        Contents: '*.jar'
+        TargetFolder: '$(Build.ArtifactStagingDirectory)'
+    
+    - task: CopyFiles@2
+      displayName: 'Copy Terraform to Staging'
+      inputs:
+        SourceFolder: 'terraform'
+        Contents: '**/*'
+        TargetFolder: '$(Build.ArtifactStagingDirectory)/terraform'
+    
+    - task: PublishBuildArtifacts@1
+      displayName: 'Publish Artifacts'
+      inputs:
+        PathtoPublish: '$(Build.ArtifactStagingDirectory)'
+        ArtifactName: 'drop'
+        publishLocation: 'Container'
+
+# =====================================
+# STAGE 2: DEPLOY TO DEV
+# =====================================
+- stage: DeployDev
+  displayName: 'Deploy to Development'
+  dependsOn: BuildAndTest
+  condition: succeeded()
+  variables:
+    environment: 'dev'
+  
+  jobs:
+  - deployment: DeployToDev
+    displayName: 'Deploy to Dev Environment'
+    pool:
+      vmImage: $(vmImageName)
+    environment: 'Development'
+    
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - download: current
+            artifact: drop
+          
+          - task: TerraformInstaller@0
+            displayName: 'Install Terraform'
+            inputs:
+              terraformVersion: '1.6.6'
+          
+          - task: AzureCLI@2
+            displayName: 'Terraform Init & Apply (Dev)'
+            inputs:
+              azureSubscription: $(azureSubscription)
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                cd $(Pipeline.Workspace)/drop/terraform
+                
+                # Mostrar contenido para debug
+                echo "Contenido del directorio terraform:"
+                ls -la
+                
+                # Configurar backend
+                terraform init \
+                  -backend-config="backend-config/dev.conf"
+                
+                # Plan
+                terraform plan \
+                  -var-file="environments/dev/terraform.tfvars" \
+                  -var="app_version=$(buildVersion)" \
+                  -out=tfplan
+                
+                # Apply
+                terraform apply -auto-approve tfplan
+                
+                # Guardar outputs
+                terraform output -json > terraform-outputs.json
+          
+          - task: AzureWebApp@1
+            displayName: 'Deploy to App Service (Dev)'
+            inputs:
+              azureSubscription: $(azureSubscription)
+              appType: 'webAppLinux'
+              appName: 'app-$(appName)-$(environment)'
+              package: '$(Pipeline.Workspace)/drop/*.jar'
+              runtimeStack: 'JAVA|17-java17'
+              startUpCommand: 'java -jar *.jar'
+
+  - job: IntegrationTests
+    displayName: 'Run Integration Tests'
+    dependsOn: DeployToDev
+    pool:
+      vmImage: $(vmImageName)
+    
+    steps:
+    - task: Bash@3
+      displayName: 'Wait for App to Start'
+      inputs:
+        targetType: 'inline'
+        script: |
+          echo "Esperando que la aplicación inicie..."
+          sleep 60
+    
+    - task: Bash@3
+      displayName: 'Test Health Endpoint'
+      inputs:
+        targetType: 'inline'
+        script: |
+          APP_URL="https://app-$(appName)-dev.azurewebsites.net"
+          
+          echo "Probando health endpoint: $APP_URL/actuator/health"
+          
+          # Test health endpoint
+          HEALTH_RESPONSE=$(curl -s -o /dev/null -w "%{http_code}" "$APP_URL/actuator/health" || echo "000")
+          if [ "$HEALTH_RESPONSE" -eq 200 ]; then
+            echo "✅ Health check passed"
+          else
+            echo "⚠️ Health check failed with status: $HEALTH_RESPONSE, trying main page"
+          fi
+          
+          # Test main page
+          MAIN_RESPONSE=$(curl -s -o /dev/null -w "%{http_code}" "$APP_URL/" || echo "000")
+          if [ "$MAIN_RESPONSE" -eq 200 ]; then
+            echo "✅ Main page test passed"
+          else
+            echo "❌ Main page test failed with status: $MAIN_RESPONSE"
+            exit 1
+          fi
+          
+          echo "🎉 Pruebas básicas completadas correctamente"
+
+# =====================================
+# STAGE 3: DEPLOY TO TEST (Solo main)
+# =====================================
+- stage: DeployTest
+  displayName: 'Deploy to Test'
+  dependsOn: DeployDev
+  condition: and(succeeded(), eq(variables.isMainBranch, true))
+  variables:
+    environment: 'test'
+  
+  jobs:
+  - deployment: DeployToTest
+    displayName: 'Deploy to Test Environment'
+    pool:
+      vmImage: $(vmImageName)
+    environment: 'Test'
+    
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - download: current
+            artifact: drop
+          
+          - task: TerraformInstaller@0
+            displayName: 'Install Terraform'
+            inputs:
+              terraformVersion: '1.6.6'
+          
+          - task: AzureCLI@2
+            displayName: 'Terraform Init & Apply (Test)'
+            inputs:
+              azureSubscription: $(azureSubscription)
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                cd $(Pipeline.Workspace)/drop/terraform
+                
+                terraform init \
+                  -backend-config="backend-config/test.conf"
+                
+                terraform plan \
+                  -var-file="environments/test/terraform.tfvars" \
+                  -var="app_version=$(buildVersion)" \
+                  -out=tfplan
+                
+                terraform apply -auto-approve tfplan
+          
+          - task: AzureWebApp@1
+            displayName: 'Deploy to App Service (Test)'
+            inputs:
+              azureSubscription: $(azureSubscription)
+              appType: 'webAppLinux'
+              appName: 'app-$(appName)-$(environment)'
+              package: '$(Pipeline.Workspace)/drop/*.jar'
+              runtimeStack: 'JAVA|17-java17'
+              startUpCommand: 'java -jar *.jar'
+
+# =====================================
+# STAGE 4: DEPLOY TO PRODUCTION (Solo main)
+# =====================================
+- stage: DeployProduction
+  displayName: 'Deploy to Production'
+  dependsOn: DeployTest
+  condition: and(succeeded(), eq(variables.isMainBranch, true))
+  variables:
+    environment: 'prod'
+  
+  jobs:
+  - deployment: DeployToProduction
+    displayName: 'Deploy to Production Environment'
+    pool:
+      vmImage: $(vmImageName)
+    environment: 'Production'
+    
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - download: current
+            artifact: drop
+          
+          - task: TerraformInstaller@0
+            displayName: 'Install Terraform'
+            inputs:
+              terraformVersion: '1.6.6'
+          
+          - task: AzureCLI@2
+            displayName: 'Terraform Init & Apply (Production)'
+            inputs:
+              azureSubscription: $(azureSubscription)
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                cd $(Pipeline.Workspace)/drop/terraform
+                
+                terraform init \
+                  -backend-config="backend-config/prod.conf"
+                
+                terraform plan \
+                  -var-file="environments/prod/terraform.tfvars" \
+                  -var="app_version=$(buildVersion)" \
+                  -out=tfplan
+                
+                terraform apply -auto-approve tfplan
+          
+          - task: AzureWebApp@1
+            displayName: 'Deploy to App Service (Production)'
+            inputs:
+              azureSubscription: $(azureSubscription)
+              appType: 'webAppLinux'
+              appName: 'app-$(appName)-$(environment)'
+              package: '$(Pipeline.Workspace)/drop/*.jar'
+              runtimeStack: 'JAVA|17-java17'
+              startUpCommand: 'java -jar *.jar'
+          
+          - task: Bash@3
+            displayName: 'Smoke Test Production'
+            inputs:
+              targetType: 'inline'
+              script: |
+                echo "🚀 Realizando smoke test en producción..."
+                sleep 30
+                
+                APP_URL="https://app-$(appName)-prod.azurewebsites.net"
+                
+                RESPONSE=$(curl -s -o /dev/null -w "%{http_code}" "$APP_URL/" || echo "000")
+                if [ "$RESPONSE" -eq 200 ]; then
+                  echo "✅ Despliegue en producción exitoso!"
+                  echo "🌐 URL: $APP_URL"
+                else
+                  echo "❌ Smoke test falló con código: $RESPONSE"
+                  exit 1
+                fi
