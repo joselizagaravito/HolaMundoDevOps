@@ -7,6 +7,5 @@ target/
 **/tmp/
 docs/
 scripts/
-terraform/
 Makefile
 azure-pipelines.yml
